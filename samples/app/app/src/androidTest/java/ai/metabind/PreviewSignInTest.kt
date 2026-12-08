@@ -60,15 +60,8 @@ class PreviewSignInTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val credentials = PreviewCredentials(context)
         val project = MCPPreviewLink.parse(link.removeSuffix("/draft"))!!
-        val config = AuthorizationServiceConfiguration(Uri.parse("https://www.metabind.ai/oauth/authorize"), Uri.parse("https://api.metabind.ai/oauth/token"))
-        val request = AuthorizationRequest.Builder(config, "test-client", ResponseTypeValues.CODE, Uri.parse("${context.packageName}.oauth://callback"))
-            .setScope("read:types read:packages read:assets execute:mcp execute:mcp-draft offline_access")
-            .setAdditionalParameters(mapOf("project_id" to project.projectId)).build()
-        val response = AuthorizationResponse.Builder(request).setState(request.state).setAuthorizationCode("test-code").build()
-        val token = TokenResponse.Builder(response.createTokenExchangeRequest()).setTokenType("Bearer")
-            .setAccessToken("test-access-token").setAccessTokenExpiresIn(3600L).setRefreshToken("test-refresh-token").build()
         try {
-            credentials.save(project, AuthState(response, token, null).jsonSerializeString())
+            credentials.save(project, savedSession(project, mapOf("resource" to project.serverUrl)))
             val restored = PreviewOAuth(context, PreviewCredentials(context))
             assertEquals("test-access-token", restored.accessToken(project))
             val dev = MCPPreviewLink.parse(link.replace("mcp.", "mcp-dev."))!!
@@ -76,5 +69,32 @@ class PreviewSignInTest {
             restored.disconnect(project)
             assertTrue(runCatching { restored.accessToken(project) }.exceptionOrNull() is PreviewOAuth.SignInRequired)
         } finally { credentials.remove(project) }
+    }
+
+    @Test fun sessionSavedWithoutResourceAsksForSignInAgain() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val credentials = PreviewCredentials(context)
+        val project = MCPPreviewLink.parse(link.removeSuffix("/draft"))!!
+        val draft = MCPPreviewLink.parse(link)!!
+        try {
+            for (stale in listOf(emptyMap(), mapOf("resource" to draft.serverUrl))) {
+                credentials.save(project, savedSession(project, stale))
+                val auth = PreviewOAuth(context, PreviewCredentials(context))
+                assertTrue(runCatching { auth.accessToken(project) }.exceptionOrNull() is PreviewOAuth.SignInRequired)
+                assertFalse(auth.hasSession(project))
+            }
+        } finally { credentials.remove(project) }
+    }
+
+    private fun savedSession(project: MCPPreviewLink, resource: Map<String, String>): String {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val config = AuthorizationServiceConfiguration(Uri.parse("https://www.metabind.ai/oauth/authorize"), Uri.parse("https://api.metabind.ai/oauth/token"))
+        val request = AuthorizationRequest.Builder(config, "test-client", ResponseTypeValues.CODE, Uri.parse("${context.packageName}.oauth://callback"))
+            .setScope("read:types read:packages read:assets execute:mcp execute:mcp-draft offline_access")
+            .setAdditionalParameters(resource + ("project_id" to project.projectId)).build()
+        val response = AuthorizationResponse.Builder(request).setState(request.state).setAuthorizationCode("test-code").build()
+        val token = TokenResponse.Builder(response.createTokenExchangeRequest(resource)).setTokenType("Bearer")
+            .setAccessToken("test-access-token").setAccessTokenExpiresIn(3600L).setRefreshToken("test-refresh-token").build()
+        return AuthState(response, token, null).jsonSerializeString()
     }
 }
