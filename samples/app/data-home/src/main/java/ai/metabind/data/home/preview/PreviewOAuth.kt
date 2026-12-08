@@ -64,7 +64,7 @@ class PreviewOAuth @Inject constructor(
         val config = AuthorizationServiceConfiguration(Uri.parse(authorization), Uri.parse(token))
         val request = AuthorizationRequest.Builder(config, clientId, ResponseTypeValues.CODE, callback)
             .setScope(OAuthTrust.scopes)
-            .setAdditionalParameters(mapOf("project_id" to project.projectId)).build()
+            .setAdditionalParameters(parameters(project) + ("project_id" to project.projectId)).build()
         service.getAuthorizationRequestIntent(request)
     }
 
@@ -74,12 +74,13 @@ class PreviewOAuth @Inject constructor(
         val request = response.request
         require(request.redirectUri == callback && request.responseType == ResponseTypeValues.CODE)
         require(request.additionalParameters["project_id"] == project.projectId)
+        require(request.additionalParameters["resource"] == project.serverUrl)
         require(!request.state.isNullOrBlank() && request.state == response.state)
         require(!request.codeVerifier.isNullOrBlank() && request.codeVerifierChallengeMethod == "S256")
         require(OAuthTrust.validScope(request.scope.orEmpty()))
         validateConfiguration(project, request.configuration)
         val token = suspendCancellableCoroutine<TokenResponse> { continuation ->
-            service.performTokenRequest(response.createTokenExchangeRequest()) { value, error ->
+            service.performTokenRequest(response.createTokenExchangeRequest(parameters(project))) { value, error ->
                 if (continuation.isActive) {
                     if (value != null && error == null) continuation.resume(value)
                     else continuation.resumeWithException(SignInRequired())
@@ -99,10 +100,16 @@ class PreviewOAuth @Inject constructor(
         val state = try { AuthState.jsonDeserialize(encoded) } catch (_: Exception) { throw SignInRequired() }
         validateConfiguration(project, state.authorizationServiceConfiguration ?: throw SignInRequired())
         if (!state.isAuthorized || !OAuthTrust.validScope(state.scope.orEmpty())) throw SignInRequired()
+        // A grant is bound to the resource it was issued for; one issued before `resource`
+        // was sent cannot be refreshed with it, so ask for a fresh sign-in instead.
+        if (state.lastAuthorizationResponse?.request?.additionalParameters?.get("resource") != project.serverUrl) {
+            withContext(Dispatchers.IO) { credentials.remove(project) }
+            throw SignInRequired()
+        }
         if ((state.accessTokenExpirationTime ?: 0) <= System.currentTimeMillis() + 60_000 && state.refreshToken == null) throw SignInRequired()
         try {
             val token = suspendCancellableCoroutine<String> { continuation ->
-                state.performActionWithFreshTokens(service) { accessToken, _, error ->
+                state.performActionWithFreshTokens(service, parameters(project)) { accessToken, _, error ->
                     if (continuation.isActive) {
                         when {
                             error?.error in setOf("invalid_grant", "invalid_client") -> continuation.resumeWithException(SignInRequired())
@@ -125,6 +132,14 @@ class PreviewOAuth @Inject constructor(
     suspend fun disconnect(project: MCPPreviewLink) = mutex.withLock {
         withContext(Dispatchers.IO) { credentials.remove(project) }
     }
+
+    /**
+     * RFC 8707 `resource`: the link's own MCP URL, the exact same string on the authorization
+     * request, the code exchange and every refresh. The server refuses MCP scopes without it
+     * (`invalid_target`), and a grant for the published link does not cover `/draft` or the
+     * reverse, which matches credentials being stored per `serverUrl`.
+     */
+    private fun parameters(project: MCPPreviewLink) = mapOf("resource" to project.serverUrl)
 
     private fun validateConfiguration(project: MCPPreviewLink, config: AuthorizationServiceConfiguration) {
         OAuthTrust.validate(project.isDevelopment, config.authorizationEndpoint.toString(), config.tokenEndpoint.toString())
